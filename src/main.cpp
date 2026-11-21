@@ -1,13 +1,23 @@
 #include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiMulti.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <TJpg_Decoder.h>
 #include <TFT_eSPI.h>
+#include <base64.h>
+#include "config.h"
 
 // -------------------------------------------------------------
-// SPOTIFY DECK - MINIMAL APPLE/IOS STYLE (ROBUST & FAST)
-// Clean, elegant, distraction-free Now Playing widget
-// Matches the minimal Apple Music / iOS Lock Screen layout
+// SPOTIFY DECK - STANDALONE BAG CHARM EDITION
+// Connects directly to Phone Hotspot / Wi-Fi
+// Downloads song metadata & real album art from Spotify Web API
 // -------------------------------------------------------------
 
 TFT_eSPI tft = TFT_eSPI();
+WiFiMulti wifiMulti;
+WiFiClientSecure secureClient;
 
 // Hardware Push Button Pins
 #define PIN_BOOT_BTN   0   // On-board BOOT button: Play / Pause toggle
@@ -22,6 +32,7 @@ TFT_eSPI tft = TFT_eSPI();
 #define COLOR_TEXT_MUTED    0x8C71  // #8E8E93 iOS Secondary Grey
 #define COLOR_BAR_BG        0x39E7  // #3A3A3C Progress bar background
 #define COLOR_BAR_FILL      0xE71C  // #E5E5EA Bright Silver / White
+#define COLOR_SPOTIFY_GREEN 0x1DB9  // Spotify Accent Green
 
 // Layout (Landscape 160 x 128)
 #define SCREEN_W 160
@@ -43,6 +54,7 @@ struct TrackState {
   String title = "Not Playing";
   String artist = "Waiting";
   String album = "";
+  String artUrl = "";
   int durationSec = 240;
   int progressSec = 0;
   bool isPlaying = false;
@@ -55,13 +67,26 @@ unsigned long lastBootPress = 0;
 unsigned long lastNextPress = 0;
 unsigned long lastPrevPress = 0;
 unsigned long lastPlayPress = 0;
-const unsigned long DEBOUNCE_MS = 300;
+const unsigned long DEBOUNCE_MS = 400;
 
 // Marquee scroll
 int titleScrollOffset = 0;
 unsigned long lastScrollTime = 0;
 int scrollPauseCount = 0;
 const int TITLE_WINDOW_CHARS = 9;
+
+// Spotify API State
+String accessToken = "";
+unsigned long tokenExpiresAt = 0;
+unsigned long lastPollTime = 0;
+const unsigned long POLL_INTERVAL_MS = 2000; // Poll Spotify every 2 seconds
+
+// TJpg_Decoder output callback
+bool tft_output(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t* bitmap) {
+  if (y >= tft.height()) return 0;
+  tft.pushImage(x, y, w, h, bitmap);
+  return 1;
+}
 
 // Clip the 4 corners of the album art to make it smoothly rounded
 void roundArtworkCorners() {
@@ -70,32 +95,28 @@ void roundArtworkCorners() {
   int s = ART_SIZE;
   int r = ART_RADIUS;
 
-  // Corner 1: Top-Left
   tft.fillRect(x, y, r, 1, COLOR_BG);
   tft.fillRect(x, y + 1, r - 1, 1, COLOR_BG);
   tft.fillRect(x, y + 2, r - 2, 1, COLOR_BG);
   tft.fillRect(x, y + 3, r - 3, 1, COLOR_BG);
 
-  // Corner 2: Top-Right
   tft.fillRect(x + s - r, y, r, 1, COLOR_BG);
   tft.fillRect(x + s - r + 1, y + 1, r - 1, 1, COLOR_BG);
   tft.fillRect(x + s - r + 2, y + 2, r - 2, 1, COLOR_BG);
   tft.fillRect(x + s - r + 3, y + 3, r - 3, 1, COLOR_BG);
 
-  // Corner 3: Bottom-Left
   tft.fillRect(x, y + s - 1, r, 1, COLOR_BG);
   tft.fillRect(x, y + s - 2, r - 1, 1, COLOR_BG);
   tft.fillRect(x, y + s - 3, r - 2, 1, COLOR_BG);
   tft.fillRect(x, y + s - 4, r - 3, 1, COLOR_BG);
 
-  // Corner 4: Bottom-Right
   tft.fillRect(x + s - r, y + s - 1, r, 1, COLOR_BG);
   tft.fillRect(x + s - r + 1, y + s - 2, r - 1, 1, COLOR_BG);
   tft.fillRect(x + s - r + 2, y + s - 3, r - 2, 1, COLOR_BG);
   tft.fillRect(x + s - r + 3, y + s - 4, r - 3, 1, COLOR_BG);
 }
 
-// Draw default sleek placeholder art
+// Draw default sleek placeholder art (vinyl record)
 void drawDefaultArtwork() {
   tft.fillRoundRect(ART_X, ART_Y, ART_SIZE, ART_SIZE, ART_RADIUS, COLOR_CARD_BG);
   
@@ -108,10 +129,11 @@ void drawDefaultArtwork() {
   tft.fillCircle(cx, cy, 2, TFT_BLACK);
 }
 
-// Draw top-right subtle icons (Speaker & Bluetooth)
+// Draw top icons (Subtle speaker & Wi-Fi indicator)
 void drawTopIcons() {
   tft.fillRect(RIGHT_X, 10, RIGHT_W + 4, 12, COLOR_BG);
 
+  // 1. Speaker icon
   int sx = 134;
   int sy = 12;
   tft.fillRect(sx, sy + 2, 3, 4, COLOR_TEXT_MUTED);
@@ -121,16 +143,13 @@ void drawTopIcons() {
   tft.drawPixel(sx + 8, sy + 3, COLOR_TEXT_MUTED);
   tft.drawPixel(sx + 8, sy + 4, COLOR_TEXT_MUTED);
   tft.drawPixel(sx + 8, sy + 5, COLOR_TEXT_MUTED);
-  tft.drawPixel(sx + 10, sy + 1, COLOR_TEXT_MUTED);
-  tft.drawPixel(sx + 10, sy + 6, COLOR_TEXT_MUTED);
 
-  int bx = 149;
-  int by = 11;
-  tft.drawLine(bx + 2, by, bx + 2, by + 8, COLOR_TEXT_MUTED);
-  tft.drawLine(bx + 2, by, bx + 5, by + 2, COLOR_TEXT_MUTED);
-  tft.drawLine(bx + 5, by + 2, bx, by + 6, COLOR_TEXT_MUTED);
-  tft.drawLine(bx + 2, by + 8, bx + 5, by + 6, COLOR_TEXT_MUTED);
-  tft.drawLine(bx + 5, by + 6, bx, by + 2, COLOR_TEXT_MUTED);
+  // 2. Wi-Fi dot icon
+  int wx = 150;
+  int wy = 12;
+  uint16_t wifiCol = (WiFi.status() == WL_CONNECTED) ? COLOR_SPOTIFY_GREEN : COLOR_TEXT_MUTED;
+  tft.fillCircle(wx + 2, wy + 5, 2, wifiCol);
+  tft.drawCircle(wx + 2, wy + 5, 4, wifiCol);
 }
 
 // Draw Song Title (clean, centered, with marquee scrolling if long)
@@ -182,11 +201,9 @@ void drawControls() {
   // 2. Play / Pause
   int cx = RIGHT_CX;
   if (track.isPlaying) {
-    // Two vertical bars || (Playing state -> show pause icon)
     tft.fillRoundRect(cx - 4, cy - 7, 3, 14, 1, COLOR_TEXT_WHITE);
     tft.fillRoundRect(cx + 2, cy - 7, 3, 14, 1, COLOR_TEXT_WHITE);
   } else {
-    // Solid right play triangle > (Paused state -> show play icon)
     tft.fillTriangle(cx - 3, cy - 7, cx - 3, cy + 7, cx + 6, cy, COLOR_TEXT_WHITE);
   }
 
@@ -217,10 +234,8 @@ void drawProgress() {
   int barW = RIGHT_W - 4; // ~66 px
   int barH = 3;
 
-  // Background track
   tft.fillRoundRect(barX, barY, barW, barH, 1, COLOR_BAR_BG);
 
-  // Filled progress
   if (track.durationSec > 0) {
     int fillW = (track.progressSec * barW) / track.durationSec;
     if (fillW > barW) fillW = barW;
@@ -229,14 +244,11 @@ void drawProgress() {
     }
   }
 
-  // Timestamps under bar
   tft.fillRect(barX - 2, 103, barW + 6, 12, COLOR_BG);
   tft.setTextColor(COLOR_TEXT_MUTED, COLOR_BG);
 
-  // Left: 0:06 (elapsed)
   tft.drawString(formatTime(track.progressSec), barX, 104, 1);
 
-  // Right: -3:22 (remaining)
   int remainSec = track.durationSec - track.progressSec;
   if (remainSec < 0) remainSec = 0;
   String remStr = formatTime(remainSec, true);
@@ -244,7 +256,7 @@ void drawProgress() {
   tft.drawString(remStr, barX + barW - rw, 104, 1);
 }
 
-// Render complete initial UI
+// Render complete standby / player UI
 void renderFullUI() {
   tft.fillScreen(COLOR_BG);
   if (!track.hasArt) {
@@ -259,125 +271,216 @@ void renderFullUI() {
   drawProgress();
 }
 
-// Receive raw 68x68 RGB565 thumbnail over serial
-void receiveArtwork(int width, int height, int totalBytes) {
-  tft.setAddrWindow(ART_X, ART_Y, width, height);
-
-  const int CHUNK_SIZE = 128;
-  uint8_t buf[CHUNK_SIZE];
-  int bytesRead = 0;
-  unsigned long startWait = millis();
-
-  while (bytesRead < totalBytes && (millis() - startWait < 3000)) {
-    if (Serial.available()) {
-      int toRead = min((int)Serial.available(), totalBytes - bytesRead);
-      if (toRead > CHUNK_SIZE) toRead = CHUNK_SIZE;
-      int r = Serial.readBytes((char*)buf, toRead);
-      if (r > 0) {
-        bytesRead += r;
-        tft.pushColors((uint16_t*)buf, r / 2, true); // true = swap big-endian
-        startWait = millis();
-      }
-    } else {
-      delay(2);
-    }
+// Download JPEG album art from URL and draw on screen
+void downloadAndDrawArtwork(const String& url) {
+  if (url.length() == 0) {
+    track.hasArt = false;
+    drawDefaultArtwork();
+    return;
   }
 
-  track.hasArt = (bytesRead >= totalBytes);
-  if (track.hasArt) {
-    roundArtworkCorners();
+  Serial.println("[Art] Downloading JPEG: " + url);
+  HTTPClient http;
+  http.setTimeout(8000);
+  http.setUserAgent("ESP32-SpotifyDeck/1.0");
+  http.begin(secureClient, url);
+  int httpCode = http.GET();
+
+  if (httpCode == 200) {
+    int len = http.getSize();
+    if (len > 0 && len < 24000) {
+      uint8_t* buf = (uint8_t*)malloc(len);
+      if (buf) {
+        WiFiClient* stream = http.getStreamPtr();
+        int bytesRead = 0;
+        unsigned long startWait = millis();
+        while (bytesRead < len && (millis() - startWait < 4000)) {
+          if (stream->available()) {
+            int r = stream->readBytes((char*)(buf + bytesRead), len - bytesRead);
+            if (r > 0) bytesRead += r;
+          } else {
+            delay(5);
+          }
+        }
+
+        if (bytesRead >= len) {
+          tft.fillRoundRect(ART_X, ART_Y, ART_SIZE, ART_SIZE, ART_RADIUS, COLOR_CARD_BG);
+          TJpgDec.drawJpg(ART_X + 2, ART_Y + 2, buf, len);
+          roundArtworkCorners();
+          track.hasArt = true;
+          Serial.println("[Art] Successfully rendered album cover!");
+        }
+        free(buf);
+      }
+    }
   } else {
+    Serial.printf("[Art] Failed, HTTP: %d\n", httpCode);
+    track.hasArt = false;
     drawDefaultArtwork();
   }
+  http.end();
 }
 
-// Process incoming line commands from Python
-void processCommand(String line) {
-  line.trim();
-  if (line.length() == 0) return;
+// Refresh Spotify Access Token using the stored Refresh Token
+bool refreshSpotifyToken() {
+  Serial.println("[Spotify] Refreshing Access Token...");
+  secureClient.stop(); // Clean any stale connection
 
-  // Track info: T:<title>\t<artist>\t<album>\t<durationSec>\t<progressSec>\t<isPlaying>\t<hasArt>
-  if (line.startsWith("T:")) {
-    String payload = line.substring(2);
-    int idx0 = payload.indexOf('\t');
-    int idx1 = payload.indexOf('\t', idx0 + 1);
-    int idx2 = payload.indexOf('\t', idx1 + 1);
-    int idx3 = payload.indexOf('\t', idx2 + 1);
-    int idx4 = payload.indexOf('\t', idx3 + 1);
-    int idx5 = payload.indexOf('\t', idx4 + 1);
+  HTTPClient http;
+  http.setTimeout(15000);
+  http.setUserAgent("ESP32-SpotifyDeck/1.0");
+  http.begin(secureClient, "https://accounts.spotify.com/api/token");
+  http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+  http.addHeader("Authorization", "Basic " SPOTIFY_AUTH_BASIC);
 
-    if (idx0 != -1 && idx1 != -1 && idx2 != -1) {
-      String newTitle = payload.substring(0, idx0);
-      String newArtist = payload.substring(idx0 + 1, idx1);
-      String newAlbum = payload.substring(idx1 + 1, idx2);
-      
-      int dur = 240, prog = 0;
-      bool playing = true, art = false;
-      
-      if (idx3 != -1) dur = payload.substring(idx2 + 1, idx3).toInt();
-      if (idx4 != -1) prog = payload.substring(idx3 + 1, idx4).toInt();
-      if (idx5 != -1) {
-        playing = (payload.substring(idx4 + 1, idx5) == "1");
-        art = (payload.substring(idx5 + 1) == "1");
+  String body = "grant_type=refresh_token&refresh_token=" + String(SPOTIFY_REFRESH_TOKEN) + "&client_id=" + String(SPOTIFY_CLIENT_ID);
+  int httpCode = http.POST(body);
+
+  if (httpCode == 200) {
+    String payload = http.getString();
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, payload);
+    if (!err) {
+      accessToken = doc["access_token"].as<String>();
+      int expiresIn = doc["expires_in"] | 3600;
+      tokenExpiresAt = millis() + (expiresIn - 120) * 1000UL; // Refresh 2m before expiry
+      Serial.println("[Spotify] New Access Token ready!");
+      http.end();
+      return true;
+    }
+  }
+  Serial.printf("[Spotify] Refresh failed, HTTP %d\n", httpCode);
+  http.end();
+  return false;
+}
+
+// Poll Spotify currently playing endpoint
+void pollSpotify() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  // Refresh token if needed
+  if (accessToken.length() == 0 || millis() >= tokenExpiresAt) {
+    static unsigned long lastRefreshAttempt = 0;
+    if (accessToken.length() == 0 && millis() - lastRefreshAttempt < 10000) {
+      return; // Backoff: wait at least 10s before retrying
+    }
+    lastRefreshAttempt = millis();
+    if (!refreshSpotifyToken()) return;
+  }
+
+  HTTPClient http;
+  http.setTimeout(8000);
+  http.setUserAgent("ESP32-SpotifyDeck/1.0");
+  http.begin(secureClient, "https://api.spotify.com/v1/me/player");
+  http.addHeader("Authorization", "Bearer " + accessToken);
+
+  int httpCode = http.GET();
+
+  if (httpCode != 200 && httpCode != 204) {
+    Serial.printf("[Spotify] Poll response: %d\n", httpCode);
+  }
+
+  if (httpCode == 204) {
+    // Nothing currently playing
+    if (track.title != "Not Playing") {
+      track.title = "Not Playing";
+      track.artist = "Waiting";
+      track.isPlaying = false;
+      track.hasArt = false;
+      track.artUrl = "";
+      renderFullUI();
+    }
+  } else if (httpCode == 200) {
+    WiFiClient* stream = http.getStreamPtr();
+    JsonDocument doc;
+    JsonDocument filter;
+    filter["is_playing"] = true;
+    filter["progress_ms"] = true;
+    filter["item"]["name"] = true;
+    filter["item"]["duration_ms"] = true;
+    filter["item"]["artists"][0]["name"] = true;
+    filter["item"]["album"]["name"] = true;
+    filter["item"]["album"]["images"][2]["url"] = true;
+    filter["item"]["album"]["images"][1]["url"] = true;
+    filter["item"]["album"]["images"][0]["url"] = true;
+
+    DeserializationError err = deserializeJson(doc, *stream, DeserializationOption::Filter(filter));
+    if (!err) {
+      String newTitle = doc["item"]["name"] | "Unknown Track";
+      String newArtist = doc["item"]["artists"][0]["name"] | "Unknown Artist";
+      String newAlbum = doc["item"]["album"]["name"] | "";
+      int newDuration = (doc["item"]["duration_ms"] | 240000) / 1000;
+      int newProgress = (doc["progress_ms"] | 0) / 1000;
+      bool newIsPlaying = doc["is_playing"] | false;
+
+      // Select 64x64 thumbnail if available, or larger
+      String newArtUrl = "";
+      if (doc["item"]["album"]["images"][2]["url"]) {
+        newArtUrl = doc["item"]["album"]["images"][2]["url"].as<String>();
+      } else if (doc["item"]["album"]["images"][1]["url"]) {
+        newArtUrl = doc["item"]["album"]["images"][1]["url"].as<String>();
+      } else if (doc["item"]["album"]["images"][0]["url"]) {
+        newArtUrl = doc["item"]["album"]["images"][0]["url"].as<String>();
       }
 
       bool trackChanged = (newTitle != track.title || newArtist != track.artist);
-      bool stateChanged = (playing != track.isPlaying);
+      bool artChanged = (newArtUrl != track.artUrl);
+      bool stateChanged = (newIsPlaying != track.isPlaying);
 
       track.title = newTitle;
       track.artist = newArtist;
       track.album = newAlbum;
-      track.durationSec = dur > 0 ? dur : 240;
-      track.progressSec = prog;
-      track.isPlaying = playing;
-      track.hasArt = art;
+      track.durationSec = newDuration;
+      track.progressSec = newProgress;
+      track.isPlaying = newIsPlaying;
       track.lastLocalTick = millis();
 
       if (trackChanged) {
-        if (!track.hasArt) {
-          drawDefaultArtwork();
-        }
+        Serial.printf("[Track] '%s' - %s\n", track.title.c_str(), track.artist.c_str());
         titleScrollOffset = 0;
         scrollPauseCount = 0;
         drawTrackTitle();
         drawArtist();
         drawControls();
         drawProgress();
+
+        if (artChanged) {
+          track.artUrl = newArtUrl;
+          downloadAndDrawArtwork(newArtUrl);
+        }
       } else {
         if (stateChanged) drawControls();
         drawProgress();
       }
     }
+  } else if (httpCode == 401) {
+    // Token expired, force refresh next loop
+    accessToken = "";
   }
-  // Progress heartbeat: P:<progressSec>\t<isPlaying>
-  else if (line.startsWith("P:")) {
-    String payload = line.substring(2);
-    int tab = payload.indexOf('\t');
-    if (tab != -1) {
-      track.progressSec = payload.substring(0, tab).toInt();
-      bool playing = (payload.substring(tab + 1) == "1");
-      bool stateChanged = (playing != track.isPlaying);
-      track.isPlaying = playing;
-      track.lastLocalTick = millis();
-      if (stateChanged) drawControls();
-      drawProgress();
-    }
-  }
-  // Artwork Header: A:<width>,<height>,<bytes>
-  else if (line.startsWith("A:")) {
-    String payload = line.substring(2);
-    int comma1 = payload.indexOf(',');
-    int comma2 = payload.indexOf(',', comma1 + 1);
-    if (comma1 != -1 && comma2 != -1) {
-      int w = payload.substring(0, comma1).toInt();
-      int h = payload.substring(comma1 + 1, comma2).toInt();
-      int bytes = payload.substring(comma2 + 1).toInt();
-      receiveArtwork(w, h, bytes);
-    }
-  }
+  http.end();
 }
 
-// Check push buttons silently
+// Send playback command to Spotify (play, pause, next, previous)
+void sendSpotifyCommand(const char* endpoint, const char* method) {
+  if (WiFi.status() != WL_CONNECTED || accessToken.length() == 0) return;
+
+  HTTPClient http;
+  http.setTimeout(5000);
+  http.setUserAgent("ESP32-SpotifyDeck/1.0");
+  String url = String("https://api.spotify.com/v1/me/player/") + endpoint;
+  http.begin(secureClient, url);
+  http.addHeader("Authorization", "Bearer " + accessToken);
+  http.addHeader("Content-Length", "0");
+
+  if (strcmp(method, "PUT") == 0) {
+    http.sendRequest("PUT", "");
+  } else if (strcmp(method, "POST") == 0) {
+    http.POST("");
+  }
+  http.end();
+}
+
+// Check push buttons (BOOT button on GPIO 0 toggles Play/Pause)
 void checkButtons() {
   unsigned long now = millis();
 
@@ -385,7 +488,11 @@ void checkButtons() {
   if (digitalRead(PIN_BOOT_BTN) == LOW) {
     if (now - lastBootPress > DEBOUNCE_MS) {
       lastBootPress = now;
-      Serial.println("BTN:PLAYPAUSE");
+      if (track.isPlaying) {
+        sendSpotifyCommand("pause", "PUT");
+      } else {
+        sendSpotifyCommand("play", "PUT");
+      }
       track.isPlaying = !track.isPlaying;
       drawControls();
     }
@@ -395,7 +502,9 @@ void checkButtons() {
   if (digitalRead(PIN_BTN_NEXT) == LOW) {
     if (now - lastNextPress > DEBOUNCE_MS) {
       lastNextPress = now;
-      Serial.println("BTN:NEXT");
+      sendSpotifyCommand("next", "POST");
+      delay(300);
+      pollSpotify();
     }
   }
 
@@ -403,26 +512,15 @@ void checkButtons() {
   if (digitalRead(PIN_BTN_PREV) == LOW) {
     if (now - lastPrevPress > DEBOUNCE_MS) {
       lastPrevPress = now;
-      Serial.println("BTN:PREV");
-    }
-  }
-
-  // 4. External Play Button (GPIO 27, active LOW)
-  if (digitalRead(PIN_BTN_PLAY) == LOW) {
-    if (now - lastPlayPress > DEBOUNCE_MS) {
-      lastPlayPress = now;
-      Serial.println("BTN:PLAYPAUSE");
-      track.isPlaying = !track.isPlaying;
-      drawControls();
+      sendSpotifyCommand("previous", "POST");
+      delay(300);
+      pollSpotify();
     }
   }
 }
 
 void setup() {
-  // Expand RX buffer to 2048 bytes to prevent UART FIFO overflow during artwork stream
-  Serial.setRxBufferSize(2048);
   Serial.begin(115200);
-  Serial.setTimeout(100);
 
   // Configure button pins with internal pullups
   pinMode(PIN_BOOT_BTN, INPUT_PULLUP);
@@ -432,28 +530,71 @@ void setup() {
 
   // Initialize display
   tft.init();
-  tft.setRotation(3); // Landscape 160x128
-  
-  // Render minimal clean standby screen
+  tft.setRotation(1); // Landscape 160x128 (optimal left viewing angle)
+  tft.fillScreen(COLOR_BG);
+
+  // Initialize TJpg_Decoder
+  TJpgDec.setJpgScale(1);
+  TJpgDec.setSwapBytes(true);
+  TJpgDec.setCallback(tft_output);
+
+  // Render clean Now Playing standby layout immediately
   renderFullUI();
 
-  // Announce ready
-  Serial.println("SPOTIFY_DECK_READY");
+  // Configure Wi-Fi networks (Phone Hotspot + optional Home Wi-Fi)
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false); // CRITICAL: Disable modem sleep to keep 3.3V voltage completely stable
+  WiFi.setTxPower(WIFI_POWER_8_5dBm); // CRITICAL: Cap TX power to eliminate current spikes that crash TFT charge pump!
+  wifiMulti.addAP(WIFI_SSID_1, WIFI_PASS_1);
+  wifiMulti.addAP(WIFI_SSID_2, WIFI_PASS_2);
+
+  // SSL Client configuration
+  secureClient.setInsecure();
+  secureClient.setTimeout(15);
+
+  Serial.println("[Wi-Fi] Connecting...");
+  int attempts = 0;
+  while (wifiMulti.run() != WL_CONNECTED && attempts < 20) {
+    delay(500);
+    Serial.print(".");
+    attempts++;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n[Wi-Fi] Connected! IP: " + WiFi.localIP().toString());
+    drawTopIcons(); // Updates Wi-Fi dot to green
+    refreshSpotifyToken();
+    pollSpotify();
+  } else {
+    Serial.println("\n[Wi-Fi] Still connecting in background...");
+  }
 }
 
 void loop() {
-  // 1. Incoming Serial data
-  if (Serial.available()) {
-    String line = Serial.readStringUntil('\n');
-    processCommand(line);
+  // Check Wi-Fi without spamming the radio or scanning constantly
+  if (WiFi.status() != WL_CONNECTED) {
+    static unsigned long lastWifiCheck = 0;
+    if (millis() - lastWifiCheck > 4000) {
+      lastWifiCheck = millis();
+      wifiMulti.run();
+      drawTopIcons();
+    }
+    delay(50);
+    return;
   }
 
-  // 2. Silent Hardware Button checks
+  // 1. Check hardware buttons
   checkButtons();
+
+  // 2. Poll Spotify periodically (every 2 seconds)
+  unsigned long now = millis();
+  if (now - lastPollTime >= POLL_INTERVAL_MS) {
+    lastPollTime = now;
+    pollSpotify();
+  }
 
   // 3. Smooth Marquee scrolling for long titles
   if (track.isPlaying && track.title.length() > TITLE_WINDOW_CHARS) {
-    unsigned long now = millis();
     if (now - lastScrollTime >= 350) {
       lastScrollTime = now;
       int maxOffset = track.title.length() - TITLE_WINDOW_CHARS;
@@ -475,7 +616,6 @@ void loop() {
 
   // 4. Local timeline interpolation (ticks progress every 1s when playing)
   if (track.isPlaying) {
-    unsigned long now = millis();
     if (now - track.lastLocalTick >= 1000) {
       track.lastLocalTick = now;
       if (track.progressSec < track.durationSec) {

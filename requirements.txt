@@ -1,19 +1,20 @@
-# Spotify Deck — Python dependencies
+# Spotify Deck - Python dependencies
 # Install with: pip install -r requirements.txt
 
-# Core (required on all platforms)
+# Core dependencies (required for token generator and companion script)
 pyserial>=3.5
 requests>=2.28
 Pillow>=9.0
 
-# Spotify Web API (optional — only needed for Web API mode)
+# Spotify Web API client (used by desktop companion)
 spotipy>=2.23
 
-# Windows control (optional — improves YouTube/Spotify control on Windows)
-# Uncomment if on Windows:
+# Optional: PlatformIO CLI (for building/uploading firmware via terminal)
+# platformio>=6.1.0
+
+# Optional: Windows multimedia detection
 # pywin32>=306
 # pyautogui>=0.9.54
 
-# Linux (optional — pyautogui can help with some window automation)
+# Optional: Linux desktop automation
 # pyautogui>=0.9.54
-

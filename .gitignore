@@ -7,6 +7,10 @@
 .cache
 config.json
 
+# Environment / secrets
+.env
+src/config.h
+
 # Python
 __pycache__/
 *.pyc

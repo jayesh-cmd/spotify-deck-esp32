@@ -156,8 +156,27 @@ DEMO_TRACKS = [
 ]
 
 
+def _load_dotenv():
+    """Load .env file into environment variables (no extra dependencies needed)."""
+    env_path = Path(".env")
+    if not env_path.exists():
+        return
+    with open(env_path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:  # don't override real env vars
+                os.environ[key] = value
+
+_load_dotenv()
+
+
 def load_config() -> Dict[str, Any]:
-    """Load configuration from config.json or environment."""
+    """Load configuration from .env, environment variables, or config.json."""
     config = {
         "spotify_client_id": os.getenv("SPOTIPY_CLIENT_ID", ""),
         "spotify_client_secret": os.getenv("SPOTIPY_CLIENT_SECRET", ""),
@@ -1076,15 +1095,30 @@ class SpotifyWebClient:
 
     def _init_spotify(self):
         scope = "user-read-playback-state user-modify-playback-state user-read-currently-playing"
+        cache_file = str(CACHE_DIR / ".spotify_token")
         auth_manager = SpotifyOAuth(
             client_id=self.client_id,
             client_secret=self.client_secret,
             redirect_uri=self.redirect_uri,
             scope=scope,
-            cache_path=str(CACHE_DIR / ".spotify_token"),
+            cache_path=cache_file,
             open_browser=True,
         )
+        token_info = auth_manager.validate_token(auth_manager.get_cached_token())
+        if not token_info:
+            print("\n[Spotify] Authorizing with Spotify Web API...")
+            print("          A browser tab will open for a one-time login.")
+            try:
+                auth_manager.get_access_token(as_dict=False)
+            except Exception as e:
+                print(f"[Spotify] Auth failed: {e}")
+                self.sp = None
+                return
+
+        # Disable open_browser so the 0.5s polling loop never repeatedly opens tabs
+        auth_manager.open_browser = False
         self.sp = spotipy.Spotify(auth_manager=auth_manager)
+        print("[Spotify] Web API connected successfully!\n")
 
     def get_playback_state(self) -> Optional[Dict[str, Any]]:
         if not self.sp:
@@ -1501,6 +1535,7 @@ def run_deck(args):
     last_art_track_id = None
     active_source = "None"
     last_sent_state = None
+    last_waiting_print = 0.0
 
     # ------------------------------------------------------------------
     # Platform-aware control dispatcher
@@ -1690,6 +1725,11 @@ def run_deck(args):
                     active_source = "Demo Player"
 
             if not state:
+                now = time.time()
+                if now - last_waiting_print > 2.0:
+                    sys.stdout.write("\r[Waiting] No active track playing on Spotify... (press Play in Spotify)   ")
+                    sys.stdout.flush()
+                    last_waiting_print = now
                 time.sleep(0.3)
                 continue
 
